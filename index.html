@@ -135,27 +135,57 @@ kbd{font:800 14px "Baloo 2",sans-serif;background:var(--choc);color:var(--cream)
 
 </script>
 <script>
-// Sambungan online untuk versi situs: dua HP terhubung langsung lewat PeerJS.
-// Pembuat ruang (role 0) memakai kode ruang sebagai alamat, temannya (role 1) menghubungi alamat itu.
+// Sambungan online untuk versi situs.
+// Jalur utama: dua HP terhubung langsung (PeerJS). Jalur cadangan: lewat server pesan umum (MQTT),
+// dipakai otomatis kalau jaringan memblokir sambungan langsung. Isi pesannya hanya keadaan permainan.
+const RELAY=window.RELAY_CFG||['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt'];
+function relay(url,topik,terima,siap){ // klien MQTT 3.1.1 kecil: hanya langganan dan kirim QoS 0
+  const enc=new TextEncoder(),dec=new TextDecoder();let ws,buf=new Uint8Array(0),buka=false,mati=false,ping;
+  const teks=t=>{const b=enc.encode(t);return[b.length>>8,b.length&255,...b]};
+  const paket=(kepala,isi)=>{const p=[];let n=isi.length;do{let d=n%128;n=n/128|0;p.push(n?d|128:d)}while(n);const u=new Uint8Array(1+p.length+isi.length);u[0]=kepala;u.set(p,1);u.set(isi,1+p.length);if(ws.readyState===1)ws.send(u)};
+  const olah=()=>{for(;;){let n=0,k=1,i=1,d;do{if(i>=buf.length)return;d=buf[i++];n+=(d&127)*k;k*=128}while(d&128);if(n>20000){ws.close();return}if(buf.length<i+n)return;
+    const jenis=buf[0]>>4,isi=buf.slice(i,i+n);buf=buf.slice(i+n);
+    if(jenis===2){if(isi[1]===0)paket(0x82,[0,1,...teks(topik),0]);else ws.close()}
+    else if(jenis===9){buka=true;siap()}
+    else if(jenis===3){const l=isi[0]<<8|isi[1];try{terima(JSON.parse(dec.decode(isi.slice(2+l))))}catch(e){}}}};
+  const sambung=()=>{if(mati)return;try{ws=new WebSocket(url,'mqtt')}catch(e){return}ws.binaryType='arraybuffer';buf=new Uint8Array(0);
+    ws.onopen=()=>{paket(0x10,[...teks('MQTT'),4,2,0,60,...teks('cd'+Math.random().toString(36).slice(2,14))]);clearInterval(ping);ping=setInterval(()=>paket(0xC0,[]),25000)};
+    ws.onmessage=e=>{const b=new Uint8Array(e.data),g=new Uint8Array(buf.length+b.length);g.set(buf);g.set(b,buf.length);buf=g;olah()};
+    ws.onclose=()=>{buka=false;clearInterval(ping);if(!mati)setTimeout(sambung,3000)}};
+  sambung();
+  return{kirim(o){if(buka)paket(0x30,[...teks(topik),...enc.encode(JSON.stringify(o))])},tutup(){mati=true;clearInterval(ping);setTimeout(()=>ws&&ws.close(),200)}};
+}
 window.claude={use:async()=>({join:(nama,role)=>new Promise((ok,gagal)=>{
-  const peer=new Peer(role===0?nama+'-mb1':undefined,window.PEER_CFG||{}),conns=new Map(),pres=new Map();
-  let mine={},dengar=null,galat=null,siap=false,tutup=false,ulang=0;const kapan=new Map();
-  const kabari=()=>{if(dengar&&!tutup)dengar({peers:[{peer:peer.id,kind:'viewer',sameTab:true,presence:mine},...[...pres].map(([id,p])=>({peer:id,kind:'viewer',sameTab:false,presence:p}))]})};
-  const kirim=c=>{if(c.open)try{c.send(mine)}catch(e){}};
-  const pasang=c=>{conns.set(c.peer,c);c.on('open',()=>kirim(c));
-    c.on('data',d=>{if(d&&typeof d==='object'&&!Array.isArray(d)&&pres.size<8){kapan.set(c.peer,Date.now());pres.set(c.peer,d);kabari()}});
-    const putus=()=>{if(conns.get(c.peer)!==c)return;conns.delete(c.peer);pres.delete(c.peer);kabari();if(role===1&&!tutup)setTimeout(hubungi,1500)};c.on('close',putus);c.on('error',putus)};
+  const id=Math.random().toString(36).slice(2,12)+Math.random().toString(36).slice(2,8),mulai=Date.now(),alamat=nama+'-cd1';
+  const conns=new Set(),pres=new Map(),kapan=new Map(),urut=new Map(),jalur=new Map();
+  let mine={},n=0,dengar=null,jadi=false,tutup=false,peer=null,mqKirim=0,hubung=null;
+  const langsung=()=>[...conns].some(c=>c.open&&c.hidup);
+  const kabari=()=>{if(dengar&&!tutup)dengar({peers:[{peer:id,kind:'viewer',sameTab:true,presence:mine},...[...pres].map(([q,p])=>({peer:q,kind:'viewer',sameTab:false,presence:p}))]})};
+  const terima=(m,lewat)=>{if(tutup||!m||typeof m!=='object'||typeof m.id!=='string'||m.id.length>24||m.id===id)return;
+    if(m.bye){if(pres.delete(m.id))kabari();return}
+    if(!m.p||typeof m.p!=='object'||Array.isArray(m.p)||m.p.role===role||!Number.isFinite(m.n)||m.n<=(urut.get(m.id)||0)||(!pres.has(m.id)&&pres.size>7))return;
+    urut.set(m.id,m.n);kapan.set(m.id,Date.now());jalur.set(m.id,lewat);pres.set(m.id,m.p);kabari()};
+  const perluCadangan=()=>role===1?!langsung()&&Date.now()-mulai>3500:[...jalur].some(([q,l])=>l==='mq'&&Date.now()-kapan.get(q)<12000);
+  const kirim=()=>{const m={id,n:++n,p:mine};for(const c of conns)if(c.open)try{c.send(m)}catch(e){}
+    if(Date.now()-mqKirim>150&&perluCadangan()){mqKirim=Date.now();for(const r of mq)r.kirim(m)}};
+  const siap=()=>{if(jadi||tutup)return;jadi=true;clearTimeout(batas);
+    ok({presence:async p=>{mine={...mine,...p};kirim()},onPeers(f){dengar=f;setTimeout(kabari)},leave:async()=>pergi()})};
+  const pergi=()=>{if(tutup)return;tutup=true;clearInterval(jaga);const b={id,bye:1};for(const c of conns)if(c.open)try{c.send(b)}catch(e){}for(const r of mq){r.kirim(b);r.tutup()}setTimeout(()=>peer&&peer.destroy(),200)};
+  const batas=setTimeout(()=>{if(!jadi){pergi();gagal(Error('lambat'))}},12000);
+  const mq=RELAY.map(u=>relay(u,'candydouble/v1/'+nama,m=>terima(m,'mq'),siap));
   // teman yang diam lebih dari 6 detik dianggap pergi, sampai datanya datang lagi
-  const jaga=setInterval(()=>{if(tutup){clearInterval(jaga);return}let u=false;for(const id of[...pres.keys()])if(Date.now()-kapan.get(id)>6000){pres.delete(id);u=true}if(u)kabari()},1000);
-  addEventListener('pagehide',()=>{for(const c of conns.values())c.close()});
-  const hubungi=()=>{if(!tutup&&role===1&&!conns.size&&ulang++<20&&!peer.destroyed)pasang(peer.connect(nama+'-mb1',{reliable:true,serialization:'json'}))};
-  const batas=setTimeout(()=>{if(!siap){tutup=true;peer.destroy();gagal(Error('lambat'))}},12000);
-  peer.on('open',()=>{if(siap)return;siap=true;clearTimeout(batas);if(role===1)hubungi();
-    ok({presence:async p=>{mine={...mine,...p};for(const c of conns.values())kirim(c)},onPeers(f,e){dengar=f;galat=e;setTimeout(kabari)},leave:async()=>{tutup=true;peer.destroy()}})});
-  peer.on('connection',c=>{if(role!==0||conns.size>7){c.close();return}pasang(c)});
-  peer.on('disconnected',()=>{if(!tutup)setTimeout(()=>{if(!tutup&&!peer.destroyed)try{peer.reconnect()}catch(e){}},1500)});
-  peer.on('error',e=>{if(!siap){clearTimeout(batas);tutup=true;peer.destroy();gagal(e);return}
-    if(e.type==='peer-unavailable'){conns.clear();if(role===1)setTimeout(hubungi,1500)}});
+  const jaga=setInterval(()=>{let u=false;for(const q of[...pres.keys()])if(Date.now()-kapan.get(q)>6000){pres.delete(q);u=true}for(const c of conns)if(Date.now()-c.kapan>6000)c.hidup=false;if(u)kabari()},1000);
+  addEventListener('pagehide',e=>{if(!e.persisted)pergi()});
+  const pasang=c=>{conns.add(c);c.kapan=Date.now();c.on('data',d=>{c.hidup=true;c.kapan=Date.now();terima(d,'p2p')});
+    const putus=()=>{if(!conns.delete(c))return;if(role===1&&!tutup)setTimeout(hubung,3000)};c.on('close',putus);c.on('error',putus)};
+  if(!window.TANPA_P2P)try{
+    peer=new Peer(role===0?alamat:undefined,window.PEER_CFG||{});let ulang=0;
+    hubung=()=>{if(!tutup&&role===1&&!conns.size&&ulang++<15&&!peer.destroyed&&!peer.disconnected)pasang(peer.connect(alamat,{reliable:true,serialization:'json'}))};
+    peer.on('open',()=>{if(role===1)hubung();siap()});
+    peer.on('connection',c=>{if(role!==0||conns.size>7){c.close();return}pasang(c)});
+    peer.on('disconnected',()=>{if(!tutup)setTimeout(()=>{if(!tutup&&!peer.destroyed)try{peer.reconnect()}catch(e){}},2000)});
+    peer.on('error',e=>{if(e.type==='peer-unavailable'){conns.clear();if(role===1)setTimeout(hubung,2000)}});
+  }catch(e){}
 })})};
 </script>
 <script>
